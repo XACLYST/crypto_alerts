@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from dataclasses import dataclass
 
@@ -10,6 +11,18 @@ TIMEOUT = aiohttp.ClientTimeout(total=10)
 
 # токенизированные акции (xStocks) торгуются на споте как <ТИКЕР>X/USDT, напр. TSLAXUSDT
 XSTOCK_SUFFIX = "XUSDT"
+
+
+class BybitUnavailable(Exception):
+    """Bybit не ответил или отклонил запрос: сеть, блокировка IP региона, лимит запросов."""
+
+
+class BybitError(RuntimeError):
+    """Bybit ответил, но с ошибкой по существу (например, такой пары нет)."""
+
+
+# коды Bybit, которые значат «подожди / тебя ограничили», а не «пары нет»
+_UNAVAILABLE_CODES = {10006, 10018}
 
 
 @dataclass(frozen=True)
@@ -45,12 +58,28 @@ async def _get_tickers(category: str, symbol: str | None = None) -> list[dict]:
     params = {"category": category}
     if symbol:
         params["symbol"] = symbol
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with session.get(BYBIT_URL, params=params) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-    if data.get("retCode") != 0:
-        raise RuntimeError(f"Bybit error: {data.get('retMsg')}")
+    try:
+        async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
+            async with session.get(BYBIT_URL, params=params) as resp:
+                if resp.status != 200:
+                    body = (await resp.text())[:150].replace("\n", " ")
+                    raise BybitUnavailable(f"HTTP {resp.status}: {body}")
+                data = await resp.json()
+    except BybitUnavailable as e:
+        logger.warning("Bybit недоступен (%s). HTTP 403/451 = Bybit блокирует IP сервера "
+                       "(смени регион хостинга).", e)
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        logger.warning("Bybit не отвечает: %s: %s", type(e).__name__, e)
+        raise BybitUnavailable(f"{type(e).__name__}: {e}") from e
+
+    code = data.get("retCode")
+    if code != 0:
+        message = f"код {code}: {data.get('retMsg')}"
+        if code in _UNAVAILABLE_CODES:
+            logger.warning("Bybit ограничил запросы (%s)", message)
+            raise BybitUnavailable(message)
+        raise BybitError(message)
     return data.get("result", {}).get("list", [])
 
 
@@ -84,8 +113,7 @@ async def validate_symbol(symbol: str, kind: str = "price") -> bool:
     category = "linear" if kind == "funding" else "spot"
     try:
         items = await _get_tickers(category, symbol)
-    except Exception as e:
-        logger.warning("Ошибка проверки пары %s: %s", symbol, e)
+    except BybitError:
         return False
     if not items:
         return False
@@ -95,12 +123,11 @@ async def validate_symbol(symbol: str, kind: str = "price") -> bool:
 
 
 async def get_spot_price(symbol: str) -> float | None:
-    """Текущая цена спот-пары или None, если пары нет / Bybit недоступен."""
+    """Текущая цена спот-пары или None, если пары нет. Если Bybit недоступен — BybitUnavailable."""
     try:
         items = await _get_tickers("spot", symbol)
-    except Exception as e:
-        logger.debug("Нет спот-пары %s: %s", symbol, e)
-        return None
+    except BybitError:
+        return None  # такой пары нет (а BybitUnavailable идёт наверх)
     return _f(items[0].get("lastPrice")) if items else None
 
 
@@ -122,13 +149,12 @@ async def resolve_symbol(raw: str, kind: str) -> tuple[str, float | None] | None
 
 
 async def get_symbol_info(symbol: str, kind: str = "price") -> SymbolInfo | None:
-    """Текущая цена и сопутствующие данные пары. None — пары нет или Bybit недоступен."""
+    """Текущая цена и сопутствующие данные пары. None — пары нет. Если Bybit недоступен — BybitUnavailable."""
     category = "linear" if kind == "funding" else "spot"
     try:
         items = await _get_tickers(category, symbol)
-    except Exception as e:
-        logger.debug("Нет данных по %s (%s): %s", symbol, category, e)
-        return None
+    except BybitError:
+        return None  # такой пары нет (а BybitUnavailable идёт наверх)
     if not items:
         return None
 

@@ -22,6 +22,7 @@ from alert_types import (
     PREMIUM_KINDS,
     allowed_alert_ids,
     describe_alert,
+    display_name,
     format_symbol_info,
     parse_number,
 )
@@ -46,7 +47,13 @@ from keyboards import (
     sub_kb,
     window_kb,
 )
-from price_service import fmt_price, get_symbol_info, resolve_symbol, stock_lookup
+from price_service import (
+    BybitUnavailable,
+    fmt_price,
+    get_symbol_info,
+    resolve_symbol,
+    stock_lookup,
+)
 from states import AlertForm
 from subscription import missing_channels
 from storage import (
@@ -64,6 +71,11 @@ from storage import (
 router = Router()
 
 PREMIUM_PAYLOAD = "premium_sub_30d"
+
+BYBIT_DOWN_TEXT = (
+    "⚠️ Не удалось связаться с Bybit. Попробуй через минуту. "
+    "Если ошибка повторяется — сообщи администратору."
+)
 
 ALERT_USAGE = (
     "<b>Быстро — командой:</b>\n"
@@ -169,23 +181,27 @@ async def _create_from_command(
         await _paywall(target, f"Бесплатный лимит исчерпан: {FREE_ALERT_LIMIT} алерта.")
         return
 
-    if market == "stock":
-        found = await stock_lookup(parsed.symbol)
-        if found is None:
-            await target.answer(_stock_not_found(parsed.symbol))
-            return
-        market, symbol, info = found   # market станет "xstock" или "stock"
-        price = info.price
-    else:
-        resolved = await resolve_symbol(parsed.symbol, parsed.kind)
-        if resolved is None:
-            where = "среди бессрочных контрактов" if parsed.kind == KIND_FUNDING else "на Bybit (спот)"
-            await target.answer(
-                f"Пара <code>{html.escape(parsed.symbol)}</code> не найдена {where}.\n"
-                "Проверь тикер, например <code>BTC</code> или <code>ETHUSDT</code>."
-            )
-            return
-        symbol, price = resolved
+    try:
+        if market == "stock":
+            found = await stock_lookup(parsed.symbol)
+            if found is None:
+                await target.answer(_stock_not_found(parsed.symbol))
+                return
+            market, symbol, info = found   # market станет "xstock"
+            price = info.price
+        else:
+            resolved = await resolve_symbol(parsed.symbol, parsed.kind)
+            if resolved is None:
+                where = "среди бессрочных контрактов" if parsed.kind == KIND_FUNDING else "на Bybit (спот)"
+                await target.answer(
+                    f"Пара <code>{html.escape(parsed.symbol)}</code> не найдена {where}.\n"
+                    "Проверь тикер, например <code>BTC</code> или <code>ETHUSDT</code>."
+                )
+                return
+            symbol, price = resolved
+    except BybitUnavailable:
+        await target.answer(BYBIT_DOWN_TEXT)
+        return
 
     direction = parsed.direction
     note = ""
@@ -213,7 +229,7 @@ async def _create_from_command(
         market=market,
     )
     alert_id = await add_alert(alert)
-    price_line = f"\nСейчас {symbol}: {fmt_price(price)}" if price is not None else ""
+    price_line = f"\nСейчас {display_name(symbol, market)}: {fmt_price(price)}" if price is not None else ""
     await target.answer(
         f"✅ Алерт создан:\n{describe_alert(alert)}{price_line}{note}",
         reply_markup=alert_item_kb(alert_id),
@@ -465,13 +481,17 @@ async def got_symbol(message: Message, state: FSMContext) -> None:
         )
         return
 
-    if market == "stock":
-        found = await stock_lookup(symbol)
-        info = None
-        if found is not None:
-            market, symbol, info = found  # market станет "xstock"
-    else:
-        info = await get_symbol_info(symbol, kind)
+    try:
+        if market == "stock":
+            found = await stock_lookup(symbol)
+            info = None
+            if found is not None:
+                market, symbol, info = found  # market станет "xstock"
+        else:
+            info = await get_symbol_info(symbol, kind)
+    except BybitUnavailable:
+        await message.answer(BYBIT_DOWN_TEXT)
+        return
     if info is None:
         if market == "stock":
             await message.answer(_stock_not_found(symbol))
@@ -517,7 +537,10 @@ async def _value_prompt_with_info(data: dict, kind: str, direction: str) -> str:
     """Вопрос про значение + свежая текущая цена (если Bybit ответил)."""
     market = data.get("market", "crypto")
     prompt = _value_prompt(kind, direction, market)
-    info = await get_symbol_info(data["symbol"], kind)
+    try:
+        info = await get_symbol_info(data["symbol"], kind)
+    except BybitUnavailable:
+        info = None  # без цены можно обойтись
     if info is None:
         return prompt
     return f"{format_symbol_info(data['symbol'], kind, info, market)}\n\n{prompt}"
