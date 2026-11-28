@@ -1,9 +1,10 @@
+import os
 import time
 from dataclasses import dataclass
 
 import aiosqlite
 
-DB_PATH = "alerts.db"
+from config import DB_PATH
 
 
 @dataclass
@@ -17,9 +18,13 @@ class Alert:
     triggered: bool = False
     kind: str = "price"     # price | pct | volume | funding
     window_sec: int = 0     # только для pct
+    market: str = "crypto"  # crypto | xstock (токенизированная акция на Bybit)
 
 
-_COLUMNS = "id, user_id, chat_id, symbol, threshold, direction, triggered, kind, window_sec"
+_COLUMNS = (
+    "id, user_id, chat_id, symbol, threshold, direction, triggered, "
+    "kind, window_sec, market"
+)
 
 
 async def _columns(db: aiosqlite.Connection, table: str) -> set[str]:
@@ -28,6 +33,9 @@ async def _columns(db: aiosqlite.Connection, table: str) -> set[str]:
 
 
 async def init_db() -> None:
+    folder = os.path.dirname(DB_PATH)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("""
@@ -40,7 +48,8 @@ async def init_db() -> None:
                 direction TEXT,
                 triggered BOOLEAN DEFAULT 0,
                 kind TEXT DEFAULT 'price',
-                window_sec INTEGER DEFAULT 0
+                window_sec INTEGER DEFAULT 0,
+                market TEXT DEFAULT 'crypto'
             )
         """)
         await db.execute("""
@@ -57,6 +66,8 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE alerts ADD COLUMN kind TEXT DEFAULT 'price'")
         if "window_sec" not in alert_cols:
             await db.execute("ALTER TABLE alerts ADD COLUMN window_sec INTEGER DEFAULT 0")
+        if "market" not in alert_cols:
+            await db.execute("ALTER TABLE alerts ADD COLUMN market TEXT DEFAULT 'crypto'")
         if "premium_until" not in await _columns(db, "users"):
             await db.execute("ALTER TABLE users ADD COLUMN premium_until INTEGER DEFAULT 0")
 
@@ -79,6 +90,8 @@ async def init_db() -> None:
             )
         """)
 
+        # алерты старого типа "stock" больше не обслуживаются
+        await db.execute("DELETE FROM alerts WHERE market = 'stock'")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_alerts_symbol ON alerts(symbol)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(user_id)")
         await db.commit()
@@ -90,9 +103,10 @@ async def add_alert(alert: Alert) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             "INSERT INTO alerts (user_id, chat_id, symbol, threshold, direction, "
-            "triggered, kind, window_sec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "triggered, kind, window_sec, market) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (alert.user_id, alert.chat_id, alert.symbol, alert.threshold,
-             alert.direction, int(alert.triggered), alert.kind, alert.window_sec),
+             alert.direction, int(alert.triggered), alert.kind, alert.window_sec,
+             alert.market),
         )
         await db.commit()
         return cursor.lastrowid

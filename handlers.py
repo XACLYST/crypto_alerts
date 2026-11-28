@@ -1,4 +1,5 @@
 import html
+import io
 import time
 from datetime import datetime, timezone
 
@@ -24,8 +25,10 @@ from alert_types import (
     format_symbol_info,
     parse_number,
 )
+from backup import install_backup, schedule_backup, send_backup
 from command_parser import ParseError, parse_alert_command
 from config import (
+    ADMIN_ID,
     FREE_ALERT_LIMIT,
     PREMIUM_ALERT_LIMIT,
     PREMIUM_PRICE_STARS,
@@ -43,7 +46,7 @@ from keyboards import (
     sub_kb,
     window_kb,
 )
-from price_service import fmt_price, get_symbol_info, resolve_symbol
+from price_service import fmt_price, get_symbol_info, resolve_symbol, stock_lookup
 from states import AlertForm
 from subscription import missing_channels
 from storage import (
@@ -73,6 +76,18 @@ ALERT_USAGE = (
     "<code>/alert BTC vol &gt; 50m</code> — объём за 24ч\n"
     "<code>/alert BTC fund &gt; 0.05</code> — фандинг, %\n\n"
     "Периоды: 5m, 15m, 1h, 24h. Тикер можно без USDT."
+)
+
+STOCK_USAGE = (
+    "<b>Акции — командой /stock:</b>\n"
+    "<code>/stock AAPL &gt; 200</code> — цена выше\n"
+    "<code>/stock TSLA &lt; 180</code> — цена ниже\n"
+    "<code>/stock NVDA 950</code> — направление определю сам\n\n"
+    "<b>Премиум:</b>\n"
+    "<code>/stock AAPL +3% 1h</code> — рост на 3% за час\n"
+    "<code>/stock TSLA -2% 24h</code> — падение на 2% за 24 часа\n\n"
+    "Это токенизированные акции Bybit (xStocks, 60+ бумаг: AAPL, TSLA, NVDA…). "
+    "Они торгуются и обновляются круглосуточно, а их цена может немного отличаться от биржевой."
 )
 
 FEATURES_TEXT = (
@@ -110,6 +125,11 @@ async def _ask_to_subscribe(target: Message, channels) -> None:
     )
 
 
+def _stock_not_found(ticker: str) -> str:
+    return (f"Тикер <code>{html.escape(ticker)}</code> не найден среди токенизированных "
+            "акций Bybit (xStocks).\nПроверь тикер, например <code>AAPL</code> или <code>TSLA</code>.")
+
+
 async def _open_kind_menu(target: Message, user_id: int, state: FSMContext) -> None:
     premium = await is_user_premium(user_id)
     if premium and await count_user_alerts(user_id) >= PREMIUM_ALERT_LIMIT:
@@ -120,19 +140,20 @@ async def _open_kind_menu(target: Message, user_id: int, state: FSMContext) -> N
 
 
 async def _create_from_command(
-    target: Message, user_id: int, args: str, state: FSMContext
+    target: Message, user_id: int, args: str, state: FSMContext, market: str = "crypto"
 ) -> None:
     """Создаёт алерт из текста команды. Те же проверки, что и в кнопочном сценарии."""
     try:
-        parsed = parse_alert_command(args)
+        parsed = parse_alert_command(args, market=market)
     except ParseError as e:
-        await target.answer(f"⚠️ {html.escape(str(e))}\n\n{ALERT_USAGE}")
+        usage = STOCK_USAGE if market == "stock" else ALERT_USAGE
+        await target.answer(f"⚠️ {html.escape(str(e))}\n\n{usage}")
         return
 
     missing = await _missing_for(target.bot, user_id)
     if missing:
         # запомним команду: после подписки выполним её сами
-        await state.update_data(pending_alert=args)
+        await state.update_data(pending_alert=args, pending_market=market)
         await _ask_to_subscribe(target, missing)
         return
 
@@ -148,18 +169,28 @@ async def _create_from_command(
         await _paywall(target, f"Бесплатный лимит исчерпан: {FREE_ALERT_LIMIT} алерта.")
         return
 
-    resolved = await resolve_symbol(parsed.symbol, parsed.kind)
-    if resolved is None:
-        where = "среди бессрочных контрактов" if parsed.kind == KIND_FUNDING else "на Bybit (спот)"
-        await target.answer(
-            f"Пара <code>{html.escape(parsed.symbol)}</code> не найдена {where}.\n"
-            "Проверь тикер, например <code>BTC</code> или <code>ETHUSDT</code>."
-        )
-        return
-    symbol, price = resolved
+    if market == "stock":
+        found = await stock_lookup(parsed.symbol)
+        if found is None:
+            await target.answer(_stock_not_found(parsed.symbol))
+            return
+        market, symbol, info = found   # market станет "xstock" или "stock"
+        price = info.price
+    else:
+        resolved = await resolve_symbol(parsed.symbol, parsed.kind)
+        if resolved is None:
+            where = "среди бессрочных контрактов" if parsed.kind == KIND_FUNDING else "на Bybit (спот)"
+            await target.answer(
+                f"Пара <code>{html.escape(parsed.symbol)}</code> не найдена {where}.\n"
+                "Проверь тикер, например <code>BTC</code> или <code>ETHUSDT</code>."
+            )
+            return
+        symbol, price = resolved
 
     direction = parsed.direction
     note = ""
+    if market == "xstock":
+        note = "\nℹ️ Это токен xStock на Bybit: цена может отличаться от биржевой."
     if parsed.kind == KIND_PRICE:
         if direction is None:  # "/alert BTC 70000": сравниваем с текущей ценой
             if parsed.threshold == price:
@@ -179,6 +210,7 @@ async def _create_from_command(
         direction=direction,
         kind=parsed.kind,
         window_sec=parsed.window_sec,
+        market=market,
     )
     alert_id = await add_alert(alert)
     price_line = f"\nСейчас {symbol}: {fmt_price(price)}" if price is not None else ""
@@ -196,8 +228,9 @@ async def _create_from_command(
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
-        "Привет! Я присылаю алерты по ценам крипты (данные с Bybit).\n"
-        "Выбери действие на клавиатуре ниже 👇",
+        "Привет! Я присылаю алерты по ценам крипты (данные с Bybit)"
+        + " и акций"
+        + ".\nВыбери действие на клавиатуре ниже 👇",
         reply_markup=main_kb,
     )
 
@@ -219,7 +252,8 @@ async def help_handler(message: Message, state: FSMContext) -> None:
         "Тикер — спот-пара, как на Bybit (для фандинга — бессрочный контракт). "
         "Цена указывается в валюте котировки, для BTCUSDT это USDT.\n\n"
         f"Премиум: {PREMIUM_PRICE_STARS} ⭐ в месяц, кнопка «⭐ Премиум».\n\n"
-        + ALERT_USAGE,
+        + ALERT_USAGE
+        + f"\n\n{STOCK_USAGE}",
         reply_markup=main_kb,
     )
 
@@ -246,14 +280,39 @@ async def check_subscription(callback: CallbackQuery, state: FSMContext) -> None
         await callback.answer(f"Ты ещё не подписан на: {names}", show_alert=True)
         return
 
-    pending = (await state.get_data()).get("pending_alert")
+    data = await state.get_data()
+    pending = data.get("pending_alert")
+    pending_market = data.get("pending_market", "crypto")
     await callback.message.edit_text("✅ Спасибо за подписку!")
     if pending:
         await state.clear()
-        await _create_from_command(callback.message, user_id, pending, state)
+        await _create_from_command(callback.message, user_id, pending, state, pending_market)
     else:
         await _open_kind_menu(callback.message, user_id, state)
     await callback.answer()
+
+
+# ---- админ: бэкап и восстановление базы (фильтр по id: остальным эти хендлеры невидимы) ----
+_ADMIN = F.from_user.id == (ADMIN_ID or 0)
+
+
+@router.message(Command("backup"), _ADMIN)
+async def cmd_backup(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if not await send_backup(message.bot, "вручную", manual=True):
+        await message.answer("Не получилось отправить бэкап, смотри логи сервиса.")
+
+
+@router.message(F.document, _ADMIN)
+async def admin_restore(message: Message, state: FSMContext) -> None:
+    doc = message.document
+    if not (doc.file_name or "").lower().endswith(".db") or (doc.file_size or 0) > 20 * 1024 * 1024:
+        await message.answer("Пришли файл базы с расширением .db (до 20 МБ).")
+        return
+    buf = io.BytesIO()
+    await message.bot.download(doc, destination=buf)
+    ok, info = await install_backup(buf.getvalue())
+    await message.answer(f"✅ База восстановлена: {info}" if ok else f"❌ Не подошло: {info}")
 
 
 @router.message(Command("alert", "a"))
@@ -264,6 +323,16 @@ async def cmd_alert(message: Message, command: CommandObject, state: FSMContext)
         await message.answer(ALERT_USAGE)
         return
     await _create_from_command(message, message.from_user.id, args, state)
+
+
+@router.message(Command("stock", "s"))
+async def cmd_stock(message: Message, command: CommandObject, state: FSMContext) -> None:
+    await state.clear()
+    args = (command.args or "").strip()
+    if not args:
+        await message.answer(STOCK_USAGE)
+        return
+    await _create_from_command(message, message.from_user.id, args, state, market="stock")
 
 
 @router.message(Command("alerts"))
@@ -328,10 +397,25 @@ async def premium_info(message: Message, state: FSMContext) -> None:
 
 # ---------- создание алерта (FSM) ----------
 
+@router.callback_query(AlertForm.waiting_kind, F.data.startswith("market:"))
+async def got_market(callback: CallbackQuery, state: FSMContext) -> None:
+    market = callback.data.split(":")[1]
+    if market not in ("crypto", "stock"):
+        await callback.answer()
+        return
+    premium = await is_user_premium(callback.from_user.id)
+    await state.update_data(market=market)
+    title = "🏛 Акции. Что отслеживаем?" if market == "stock" else "Какой алерт создаём?"
+    await callback.message.edit_text(title, reply_markup=kind_kb(premium, market))
+    await callback.answer()
+
+
 @router.callback_query(AlertForm.waiting_kind, F.data.startswith("kind:"))
 async def got_kind(callback: CallbackQuery, state: FSMContext) -> None:
     kind = callback.data.split(":")[1]
-    if kind not in {KIND_PRICE, *PREMIUM_KINDS}:
+    market = (await state.get_data()).get("market", "crypto")
+    allowed_kinds = {KIND_PRICE, KIND_PCT} if market == "stock" else {KIND_PRICE, *PREMIUM_KINDS}
+    if kind not in allowed_kinds:
         await callback.answer()
         return
 
@@ -357,11 +441,12 @@ async def got_kind(callback: CallbackQuery, state: FSMContext) -> None:
 
     await state.update_data(kind=kind)
     await state.set_state(AlertForm.waiting_symbol)
-    hint = (
-        "Введи тикер бессрочного контракта (например, <code>BTCUSDT</code>):"
-        if kind == KIND_FUNDING
-        else "Введи тикер пары (например, <code>BTCUSDT</code>, <code>GRAMUSDT</code>):"
-    )
+    if market == "stock":
+        hint = "Введи тикер акции (например, <code>AAPL</code>, <code>TSLA</code>, <code>NVDA</code>):"
+    elif kind == KIND_FUNDING:
+        hint = "Введи тикер бессрочного контракта (например, <code>BTCUSDT</code>):"
+    else:
+        hint = "Введи тикер пары (например, <code>BTCUSDT</code>, <code>GRAMUSDT</code>):"
     await callback.message.edit_text(hint, reply_markup=cancel_kb())
     await callback.answer()
 
@@ -371,6 +456,7 @@ async def got_symbol(message: Message, state: FSMContext) -> None:
     symbol = message.text.strip().upper()
     data = await state.get_data()
     kind = data["kind"]
+    market = data.get("market", "crypto")
 
     if not symbol.isascii() or " " in symbol:
         await message.answer(
@@ -379,20 +465,29 @@ async def got_symbol(message: Message, state: FSMContext) -> None:
         )
         return
 
-    info = await get_symbol_info(symbol, kind)
+    if market == "stock":
+        found = await stock_lookup(symbol)
+        info = None
+        if found is not None:
+            market, symbol, info = found  # market станет "xstock"
+    else:
+        info = await get_symbol_info(symbol, kind)
     if info is None:
-        where = "среди бессрочных контрактов Bybit" if kind == KIND_FUNDING else "на Bybit (спот)"
-        await message.answer(
-            f"Пара <code>{symbol}</code> не найдена {where}.\n"
-            "Проверь тикер — это должно быть что-то вроде <code>BTCUSDT</code>."
-        )
+        if market == "stock":
+            await message.answer(_stock_not_found(symbol))
+        else:
+            where = "среди бессрочных контрактов Bybit" if kind == KIND_FUNDING else "на Bybit (спот)"
+            await message.answer(
+                f"Пара <code>{symbol}</code> не найдена {where}.\n"
+                "Проверь тикер — это должно быть что-то вроде <code>BTCUSDT</code>."
+            )
         return
 
-    await state.update_data(symbol=symbol)
+    await state.update_data(symbol=symbol, market=market)
     await state.set_state(AlertForm.waiting_direction)
     question = "Какое движение отслеживаем?" if kind == KIND_PCT else "Когда присылать алерт?"
     await message.answer(
-        f"{format_symbol_info(symbol, kind, info)}\n\n{question}",
+        f"{format_symbol_info(symbol, kind, info, market)}\n\n{question}",
         reply_markup=direction_kb(kind),
     )
 
@@ -403,7 +498,7 @@ async def not_text(message: Message) -> None:
     await message.answer("Пришли, пожалуйста, текстом.")
 
 
-def _value_prompt(kind: str, direction: str) -> str:
+def _value_prompt(kind: str, direction: str, market: str = "crypto") -> str:
     if kind == KIND_PCT:
         word = "вырастет" if direction == "up" else "упадёт"
         return f"На сколько процентов должна измениться цена, чтобы я написал? (например, <code>5</code>)\nСлежу, пока цена {word}."
@@ -420,11 +515,12 @@ def _value_prompt(kind: str, direction: str) -> str:
 
 async def _value_prompt_with_info(data: dict, kind: str, direction: str) -> str:
     """Вопрос про значение + свежая текущая цена (если Bybit ответил)."""
-    prompt = _value_prompt(kind, direction)
+    market = data.get("market", "crypto")
+    prompt = _value_prompt(kind, direction, market)
     info = await get_symbol_info(data["symbol"], kind)
     if info is None:
         return prompt
-    return f"{format_symbol_info(data['symbol'], kind, info)}\n\n{prompt}"
+    return f"{format_symbol_info(data['symbol'], kind, info, market)}\n\n{prompt}"
 
 
 @router.callback_query(AlertForm.waiting_direction, F.data.startswith("dir:"))
@@ -484,6 +580,7 @@ async def got_value(message: Message, state: FSMContext) -> None:
         direction=data["direction"],
         kind=kind,
         window_sec=data.get("window_sec", 0),
+        market=data.get("market", "crypto"),
     )
     await state.update_data(threshold=value)
     await state.set_state(AlertForm.waiting_confirm)
@@ -516,6 +613,7 @@ async def confirm_alert(callback: CallbackQuery, state: FSMContext) -> None:
         direction=data["direction"],
         kind=data["kind"],
         window_sec=data.get("window_sec", 0),
+        market=data.get("market", "crypto"),
     )
     await add_alert(alert)
     await callback.message.edit_text(f"✅ Алерт создан:\n{describe_alert(alert)}")
@@ -599,6 +697,7 @@ async def process_successful_payment(message: Message) -> None:
     )
     if not is_new:
         return
+    schedule_backup(message.bot, "новый платёж")  # деньги важнее всего: сохраняем сразу
 
     if payment.is_recurring and not payment.is_first_recurring:
         await message.answer(f"🔄 Подписка продлена до {_date(expires)} (UTC). Спасибо!")

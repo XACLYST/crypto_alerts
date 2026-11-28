@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: crypto-alert-bot
+    runtime: python
+    plan: free
+    # Frankfurt: Bybit обычно блокирует IP из США, поэтому американские регионы не подходят
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false

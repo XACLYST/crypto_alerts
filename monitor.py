@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
@@ -51,19 +51,21 @@ class PriceHistory:
     работать не сразу, а когда накопится нужный период.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
         self._data: dict[str, deque[tuple[float, float]]] = {}
 
-    def update(self, spot: dict[str, Ticker], windows: dict[str, int], now: float) -> None:
+    def update(self, quotes, windows: dict[str, int], now: float) -> None:
+        """quotes: {symbol: объект с полем .price}."""
         for sym in [s for s in self._data if s not in windows]:
             del self._data[sym]
         for sym, window in windows.items():
-            ticker = spot.get(sym)
-            if ticker is None:
+            quote = quotes.get(sym)
+            if quote is None:
                 continue
             dq = self._data.setdefault(sym, deque())
-            dq.append((now, ticker.price))
-            cutoff = now - window - 3 * PRICE_CHECK_INTERVAL
+            dq.append((now, quote.price))
+            cutoff = now - window - 3 * self.interval
             # оставляем один "якорный" отсчёт старше окна
             while len(dq) > 1 and dq[1][0] <= cutoff:
                 dq.popleft()
@@ -77,18 +79,25 @@ class PriceHistory:
             if ts <= target:
                 return price
         oldest_ts, oldest_price = dq[0]
-        if oldest_ts <= target + 2 * PRICE_CHECK_INTERVAL:  # почти накопилось
+        if oldest_ts <= target + 2 * self.interval:  # почти накопилось
             return oldest_price
         return None  # истории ещё не хватает
 
 
-_history = PriceHistory()
+_history = PriceHistory(PRICE_CHECK_INTERVAL)
+
+
+def _pct_reading(a, change: float, price: float | None) -> Reading:
+    margin = a.threshold * PCT_REARM_RATIO
+    if a.direction == "up":
+        return Reading(change, "above", a.threshold, margin, price)
+    return Reading(change, "below", -a.threshold, margin, price)
 
 
 def read_alert(
     a, spot: dict[str, Ticker], funding: dict[str, float], now: float
 ) -> Reading | None:
-    """Приводит любой тип алерта к виду: значение / условие / порог / запас."""
+    """Приводит любой тип алерта к виду значение / условие / порог / запас."""
     ticker = spot.get(a.symbol)
     price = ticker.price if ticker else None
 
@@ -117,10 +126,7 @@ def read_alert(
             if not ref:
                 return None
             change = (ticker.price - ref) / ref * 100
-        margin = a.threshold * PCT_REARM_RATIO
-        if a.direction == "up":
-            return Reading(change, "above", a.threshold, margin, price)
-        return Reading(change, "below", -a.threshold, margin, price)
+        return _pct_reading(a, change, price)
 
     return None
 
@@ -135,44 +141,14 @@ def can_rearm(r: Reading) -> bool:
     return r.value > r.threshold + r.margin
 
 
-async def check_once(bot: Bot) -> None:
-    alerts = await get_all_alerts()  # один SELECT на весь цикл
-    if not alerts:
-        _history.update({}, {}, time.time())
-        return
-
-    premium_ids = await get_premium_user_ids()
-    allowed = allowed_alert_ids(alerts, premium_ids)
-    active = [a for a in alerts if a.id in allowed]  # остальные на паузе
-    if not active:
-        return
-
-    spot: dict[str, Ticker] = {}
-    funding: dict[str, float] = {}
-    if any(a.kind != KIND_FUNDING for a in active):
-        try:
-            spot = await fetch_spot()  # один запрос на все пары
-        except Exception:
-            logger.exception("Не удалось получить споты Bybit")
-    if any(a.kind == KIND_FUNDING for a in active):
-        try:
-            funding = await fetch_funding()  # один запрос на все контракты
-        except Exception:
-            logger.exception("Не удалось получить фандинг Bybit")
-
-    now = time.time()
-    windows: dict[str, int] = {}
-    for a in active:
-        if a.kind == KIND_PCT and a.window_sec < DAY:
-            windows[a.symbol] = max(windows.get(a.symbol, 0), a.window_sec)
-    _history.update(spot, windows, now)
-
+async def _process(bot: Bot, alerts, reader: Callable) -> None:
+    """Общая часть для крипты и акций: проверить условие, отправить, взвести заново."""
     blocked_users: set[int] = set()
 
-    for a in active:
+    for a in alerts:
         if a.user_id in blocked_users:
             continue
-        reading = read_alert(a, spot, funding, now)
+        reading = reader(a)
         if reading is None:
             continue
 
@@ -197,8 +173,51 @@ async def check_once(bot: Bot) -> None:
             await update_triggered(a.id, False)
 
 
+def _pct_windows(active) -> dict[str, int]:
+    windows: dict[str, int] = {}
+    for a in active:
+        if a.kind == KIND_PCT and a.window_sec < DAY:
+            windows[a.symbol] = max(windows.get(a.symbol, 0), a.window_sec)
+    return windows
+
+
+# ---------- крипта ----------
+
+async def check_once(bot: Bot) -> None:
+    alerts = await get_all_alerts()  # один SELECT на весь цикл
+    if not alerts:
+        _history.update({}, {}, time.time())
+        return
+
+    premium_ids = await get_premium_user_ids()
+    # лимиты считаются по ВСЕМ алертам пользователя (крипта + акции вместе)
+    allowed = allowed_alert_ids(alerts, premium_ids)
+    # xStocks — это обычные спот-пары Bybit, их ведёт тот же цикл, что и крипту
+    active = [a for a in alerts if a.id in allowed and a.market in ("crypto", "xstock")]
+    if not active:
+        _history.update({}, {}, time.time())
+        return
+
+    spot: dict[str, Ticker] = {}
+    funding: dict[str, float] = {}
+    if any(a.kind != KIND_FUNDING for a in active):
+        try:
+            spot = await fetch_spot()  # один запрос на все пары
+        except Exception:
+            logger.exception("Не удалось получить споты Bybit")
+    if any(a.kind == KIND_FUNDING for a in active):
+        try:
+            funding = await fetch_funding()  # один запрос на все контракты
+        except Exception:
+            logger.exception("Не удалось получить фандинг Bybit")
+
+    now = time.time()
+    _history.update(spot, _pct_windows(active), now)
+    await _process(bot, active, lambda a: read_alert(a, spot, funding, now))
+
+
 async def monitor_prices(bot: Bot) -> None:
-    """Фоновый цикл: раз в N секунд проверяет все активные алерты."""
+    """Фоновый цикл: раз в PRICE_CHECK_INTERVAL секунд."""
     logger.info("Monitor started")
     while True:
         try:

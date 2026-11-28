@@ -8,6 +8,9 @@ logger = logging.getLogger(__name__)
 BYBIT_URL = "https://api.bybit.com/v5/market/tickers"
 TIMEOUT = aiohttp.ClientTimeout(total=10)
 
+# токенизированные акции (xStocks) торгуются на споте как <ТИКЕР>X/USDT, напр. TSLAXUSDT
+XSTOCK_SUFFIX = "XUSDT"
+
 
 @dataclass(frozen=True)
 class Ticker:
@@ -145,3 +148,18 @@ async def get_symbol_info(symbol: str, kind: str = "price") -> SymbolInfo | None
         change24h_pct=change * 100 if change is not None else None,
         turnover24h=_f(t.get("turnover24h")),
     )
+
+
+async def stock_lookup(ticker: str) -> tuple[str, str, SymbolInfo] | None:
+    """Ищет акцию по тикеру (AAPL) среди токенизированных акций Bybit (xStocks).
+
+    AAPL -> спот-пара AAPLXUSDT. Возвращает (market, symbol, info) или None.
+    """
+    ticker = ticker.upper()
+    if not ticker.isalpha():  # xStocks бывают только с простыми тикерами (без точек)
+        return None
+    symbol = ticker + XSTOCK_SUFFIX
+    info = await get_symbol_info(symbol, "price")
+    if info is None:
+        return None
+    return "xstock", symbol, info

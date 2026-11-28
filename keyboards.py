@@ -26,17 +26,24 @@ main_kb = ReplyKeyboardMarkup(
 _CANCEL_ROW = [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")]
 
 
-def kind_kb(premium: bool) -> InlineKeyboardMarkup:
+def kind_kb(premium: bool, market: str = "crypto") -> InlineKeyboardMarkup:
     lock = "" if premium else "🔒 "
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    if market == "stock":
+        rows = [
+            [InlineKeyboardButton(text="💰 Цена акции", callback_data="kind:price")],
+            [InlineKeyboardButton(text=f"{lock}📈 Рост/падение на %", callback_data="kind:pct")],
+            [InlineKeyboardButton(text="🪙 Назад к крипте", callback_data="market:crypto")],
+        ]
+    else:
+        rows = [
             [InlineKeyboardButton(text="💰 Цена достигла уровня", callback_data="kind:price")],
             [InlineKeyboardButton(text=f"{lock}📈 Рост/падение на %", callback_data="kind:pct")],
             [InlineKeyboardButton(text=f"{lock}📊 Объём за 24ч", callback_data="kind:volume")],
             [InlineKeyboardButton(text=f"{lock}💸 Фандинг", callback_data="kind:funding")],
-            _CANCEL_ROW,
         ]
-    )
+        rows.append([InlineKeyboardButton(text="🏛 Акции", callback_data="market:stock")])
+    rows.append(_CANCEL_ROW)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def direction_kb(kind: str) -> InlineKeyboardMarkup:
